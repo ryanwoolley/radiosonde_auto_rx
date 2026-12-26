@@ -1,0 +1,103 @@
+name: Pi Docker
+run-name: ARM64 Docker · ${{ github.ref_name }}
+
+on:
+  push:
+    branches: ['**']
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: pi-docker-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  pi:
+    if: github.repository == 'ryanwoolley/radiosonde_auto_rx' && github.ref_type == 'branch' && github.event.deleted != true
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/ryanwoolley/radiosonde_auto_rx
+    steps:
+      - name: Check out the pushed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Select a tag without overwriting another branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$GITHUB_REF_NAME" in
+            testing|master) tag="$GITHUB_REF_NAME" ;;
+            *)
+              # Include a suffix so names like feature/a and feature-a stay separate.
+              slug=$(printf '%s' "$GITHUB_REF_NAME" | LC_ALL=C tr '[:upper:]' '[:lower:]' | LC_ALL=C tr -cs 'a-z0-9._-' '-')
+              suffix=$(printf '%s' "$GITHUB_REF_NAME" | sha256sum | cut -c1-10)
+              tag="dev-${slug:0:92}-$suffix"
+              ;;
+          esac
+          echo "TARGET=$IMAGE:$tag" >> "$GITHUB_ENV"
+          echo "Building $IMAGE:$tag"
+
+      - name: Build the complete receiver on native ARM64
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = aarch64
+          mkdir -p wheels
+          docker buildx build --platform linux/arm64 --load --pull \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.created=$(date -u +%FT%TZ)" \
+            -t "$TARGET" .
+
+      - name: Check decoders, KA9Q tools and the web page without a radio
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$TARGET")" = linux/arm64
+          docker run --rm --network none --entrypoint sh "$TARGET" -ec '
+            test ! -e /opt/auto_rx/station.cfg
+            for file in dft_detect rs41mod dfm09mod; do test -x "/opt/auto_rx/$file"; done
+            for tool in tune powers pcmrecord; do command -v "$tool"; done
+          '
+          docker run --rm --network none --entrypoint python3 "$TARGET" /opt/auto_rx/auto_rx.py --help >/dev/null
+          docker run --rm -i --network none --entrypoint python3 "$TARGET" - > "$RUNNER_TEMP/page.js" <<'PY'
+          from pathlib import Path
+          from flask import Flask, render_template
+          import re
+          app = Flask("pi_check", root_path=str(Path("/opt/auto_rx/autorx")))
+          with app.test_request_context("/"):
+              html = render_template("index.html")
+          scripts = re.findall(r"<script>(.*?)</script>", html, re.S)
+          if not scripts:
+              raise SystemExit("Expected inline JavaScript on the main page")
+          print("\n".join(scripts))
+          PY
+          node --check "$RUNNER_TEMP/page.js"
+
+      - name: Publish this branch's image to GHCR
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$TARGET" | tee "$RUNNER_TEMP/push.log"
+          digest=$(awk '/digest: sha256:/ {for (i=1; i<NF; i++) if ($i == "digest:") print $(i+1)}' "$RUNNER_TEMP/push.log" | tail -1)
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          docker buildx imagetools inspect "$IMAGE@$digest" >/dev/null
+          {
+            echo '### Raspberry Pi · Linux ARM64'
+            echo "Commit \`$GITHUB_SHA\`"
+            echo '~~~sh'
+            echo "docker pull $TARGET"
+            echo "docker pull $IMAGE@$digest"
+            echo '~~~'
+          } >> "$GITHUB_STEP_SUMMARY"
