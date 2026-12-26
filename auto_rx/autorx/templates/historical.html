@@ -16,6 +16,49 @@
     <link id='tabulatorsheet' href="{{ url_for('static', filename='css/tabulator_midnight.min.css') }}" rel='stylesheet'>
     <link href="{{ url_for('static', filename='css/skewt.css') }}" rel="stylesheet">
     
+    <style>
+        .leaflet-tooltip.position-tooltip {
+            padding: 0;
+            border-radius: 6px;
+        }
+        .position-tooltip::before { transform: translate(var(--tip-x), var(--tip-y)); }
+        #position-details {
+            box-sizing: border-box;
+            white-space: normal;
+            padding: 10px 12px;
+            font-size: 13px;
+            line-height: 1.4;
+            cursor: default;
+            pointer-events: auto;
+        }
+        #position-details strong { font-size: 15px; }
+        #position-details time { display: block; }
+        #position-details .coordinates, #position-details dl {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            gap: 6px;
+            margin: 6px 0 0;
+        }
+        #position-details input {
+            flex: 1;
+            min-width: 0;
+            padding: 6px;
+            font: inherit;
+            -webkit-user-select: text;
+            user-select: text;
+        }
+        #position-details button {
+            font-size: 13px;
+            padding: 0;
+            margin: 0;
+            width: 62px;
+            transition-property: background-color;
+        }
+        #position-details dt { font-size: 12px; }
+        #position-details dd { margin: 0; font-weight: bold; }
+    </style>
+
     <!-- Import local libraries -->
     <script src="{{ url_for('static', filename='js/jquery-3.6.0.min.js') }}"></script>
     <script src="{{ url_for('static', filename='js/leaflet.js') }}"></script>
@@ -269,6 +312,145 @@
                 mymap.fitBounds(layerBounds);
             }
 
+            // Share a single interactive tooltip across all historical positions.
+            const details = document.getElementById('position-template').content.firstElementChild;
+            const coordinates = details.querySelector('input');
+            const copyButton = details.querySelector('button');
+            const status = details.querySelector('[role=status]');
+            const values = details.querySelectorAll('dd');
+            const tooltip = L.tooltip({className: 'position-tooltip', opacity: 1, permanent: true}).setContent(details);
+            let activeMarker, closeTimer, copyTimer;
+
+            L.DomEvent.disableClickPropagation(details);
+            coordinates.onclick = () => coordinates.select();
+            copyButton.onclick = async function() {
+                const marker = activeMarker;
+                status.textContent = '';
+                let copied = false;
+                try {
+                    if (navigator.clipboard && navigator.clipboard.writeText) {
+                        await navigator.clipboard.writeText(coordinates.value);
+                        copied = true;
+                    } else {
+                        // Stations accessed over plain HTTP lack the Clipboard API.
+                        coordinates.select();
+                        copied = document.execCommand('copy');
+                    }
+                } catch (err) {
+                    // Leave the coordinates selected for manual copying below.
+                }
+                if (activeMarker !== marker) return;
+                if (copied) {
+                    copyButton.textContent = 'Copied';
+                    clearTimeout(copyTimer);
+                    copyTimer = setTimeout(() => copyButton.textContent = 'Copy', 1600);
+                } else {
+                    coordinates.focus({preventScroll: true});
+                    coordinates.select();
+                    status.textContent = 'Use your device’s Copy command.';
+                    fitPosition(activeMarker);
+                }
+            };
+
+            function closePosition() {
+                clearTimeout(closeTimer);
+                clearTimeout(copyTimer);
+                activeMarker = null;
+                tooltip.remove();
+            }
+
+            // Allow the pointer to cross the gap between the marker and its tooltip.
+            function leavePosition() {
+                clearTimeout(closeTimer);
+                if (window.matchMedia('(hover: hover)').matches) {
+                    closeTimer = setTimeout(closePosition, 250);
+                }
+            }
+            details.onmouseenter = () => clearTimeout(closeTimer);
+            details.onmouseleave = leavePosition;
+            details.onfocusout = function(e) {
+                if (e.relatedTarget && !details.contains(e.relatedTarget) && !details.matches(':hover')) closePosition();
+            };
+
+            // Keep the tooltip in the map without moving the map or covering its marker.
+            function fitPosition(marker) {
+                const point = mymap.latLngToContainerPoint(marker.getLatLng());
+                const size = mymap.getSize();
+                const above = point.y > size.y / 2;
+                const width = Math.min(254, size.x - 10);
+                details.style.width = width + 'px';
+                const beside = size.x / 2 >= width + 20;
+                tooltip.options.direction = beside ? 'auto' : (above ? 'top' : 'bottom');
+                tooltip.options.offset = beside ? [8, 0] : [0, above ? -8 : 8];
+                tooltip.setLatLng(marker.getLatLng()).addTo(mymap);
+                const box = tooltip.getElement();
+                const bounds = mymap.getContainer().getBoundingClientRect();
+                box.style.left = box.style.top = '0px';
+                const rect = box.getBoundingClientRect();
+                const dx = Math.max(bounds.left + 4 - rect.left, Math.min(0, bounds.right - 4 - rect.right));
+                const dy = Math.max(bounds.top + 4 - rect.top, Math.min(0, bounds.bottom - 4 - rect.bottom));
+                box.style.left = dx + 'px';
+                box.style.top = dy + 'px';
+                box.style.setProperty('--tip-x', -dx + 'px');
+                box.style.setProperty('--tip-y', -dy + 'px');
+            }
+
+            function positionMarker(data, key, icon) {
+                // Quick views supply objects. Plotted logs supply a coordinate array and separate fields.
+                const serial = data.serial;
+                const pos = data[key];
+                const {lat, lon, alt, datetime, range_km, bearing} = Array.isArray(pos) ? {
+                    lat: pos[0], lon: pos[1], alt: pos[2], datetime: data[key + '_time'],
+                    range_km: data[key + '_range_km'], bearing: data[key + '_bearing']
+                } : pos;
+                const label = {first: 'First observed', last: 'Last observed', burst: 'Burst'}[key];
+                const imperial = getCookie('imperial') == 'true';
+                const height = imperial ? Math.floor(alt * 3.28084) + ' ft' : Math.floor(alt) + ' m';
+                const marker = L.marker([lat, lon], {
+                    icon: icon,
+                    alt: key === 'burst' ? serial + ' Burst at ' + height : serial
+                });
+
+                function showPosition() {
+                    clearTimeout(closeTimer);
+                    if (activeMarker === marker) return;
+                    activeMarker = marker;
+                    const local = getCookie('UTC') == 'false';
+                    const date = new Date(datetime);
+                    const zone = local ? {} : {timeZone: 'UTC'};
+                    details.querySelector('strong').textContent = serial;
+                    details.querySelector('span').textContent = label;
+                    details.querySelector('time').textContent = isNaN(date) ? datetime :
+                        date.toLocaleDateString('en-GB', {day: 'numeric', month: 'short', year: 'numeric', ...zone}) +
+                        ' · ' + date.toLocaleTimeString('en-GB', zone) + (local ? ' local' : ' UTC');
+                    coordinates.value = lat + ', ' + lon;
+                    clearTimeout(copyTimer);
+                    copyButton.textContent = 'Copy';
+                    status.textContent = '';
+                    values[0].textContent = height;
+                    values[1].parentElement.hidden = values[2].parentElement.hidden = key === 'burst';
+                    if (key !== 'burst') {
+                        values[1].textContent = imperial ? Math.floor(range_km * 0.621371) + ' mi' : Math.floor(range_km) + ' km';
+                        values[2].textContent = Math.floor(bearing) + '°';
+                    }
+                    fitPosition(marker);
+                }
+
+                marker.on('mouseover click', showPosition);
+                marker.on('mouseout', leavePosition);
+                marker.on('remove', function() {
+                    if (activeMarker === marker) closePosition();
+                });
+                marker.on('keydown', function(e) {
+                    if (e.originalEvent.key === 'Enter') {
+                        e.originalEvent.preventDefault();
+                        showPosition();
+                        copyButton.focus();
+                    }
+                });
+                return marker;
+            }
+
             function showSondeLanding () {
 
                 var landingBounds = new L.LatLngBounds();
@@ -276,28 +458,6 @@
 
                 table_data.forEach(initialShow);
                 function initialShow(value, index, array) {
-
-                    //landing marker
-                    landing_lat = parseFloat(value['last']['lat']);
-                    landing_lon = parseFloat(value['last']['lon']);
-                    if (getCookie('imperial') == 'true') {
-                        landing_alt = parseFloat(value['last']['alt'])*3.28084;
-                    } else {
-                        landing_alt = parseFloat(value['last']['alt']);
-                    }
-                    if (getCookie('UTC') == 'false') {
-                        landing_time = new Date(value['last']['datetime']).toLocaleString("en-AU");
-                    } else {
-                        landing_time = value['last']['datetime'];
-                    }
-
-                    if (getCookie('imperial') == 'true') {
-                        landing_range = parseFloat(value['last']['range_km'])*0.621371;
-                    } else {
-                        landing_range = parseFloat(value['last']['range_km']);
-                    }
-
-                    landing_bearing = Math.floor(parseFloat(value['last']['bearing'])) + "˚ True.";
 
                     //check if row selected
                     var match = false;
@@ -321,18 +481,7 @@
                         });
                     }
 
-                    if (getCookie('imperial') == 'true') {
-                        landingIconTitle = value['serial'] + ' Last Observed Position (' + landing_lat + ', ' + landing_lon+ ', ' + Math.floor(landing_alt) + 'ft) <br/>at ' + landing_time + ', ' + Math.floor(landing_range) + ' mi range, ' + landing_bearing;
-                    } else {
-                        landingIconTitle = value['serial'] + ' Last Observed Position (' + landing_lat + ', ' + landing_lon+ ', ' + Math.floor(landing_alt) + 'm) <br/>at ' + landing_time + ', ' + Math.floor(landing_range) + ' km range, ' + landing_bearing;
-                    }
-
-                    landingMarker = L.marker([landing_lat, landing_lon],
-                        {
-                            alt: value['serial'],
-                            icon: landing_icon
-                        })
-                        .bindTooltip(landingIconTitle,{permanent:false,direction:'right'})
+                    const landingMarker = positionMarker(value, 'last', landing_icon)
                         .on("click", function(e){
                             // Bump up the size of the landing icon slightly on click.
                             if (e.sourceTarget.options.icon['options']['iconSize'][0] == 15) {
@@ -365,7 +514,7 @@
                             e.sourceTarget.setIcon(new_icon);
                         });
                     
-                    landingBounds.extend([landing_lat, landing_lon]);
+                    landingBounds.extend(landingMarker.getLatLng());
                     historicalsonde.addLayer(landingMarker)
                 }
                 mymap.fitBounds(landingBounds);
@@ -379,28 +528,6 @@
 
                 table_data.forEach(initialShow);
                 function initialShow(value, index, array) {
-
-                    //launch marker
-                    launch_lat = parseFloat(value['first']['lat']);
-                    launch_lon = parseFloat(value['first']['lon']);
-                    if (getCookie('imperial') == 'true') {
-                        launch_alt = parseFloat(value['first']['alt'])*3.28084;
-                    } else {
-                        launch_alt = parseFloat(value['first']['alt']);
-                    }
-                    if (getCookie('UTC') == 'false') {
-                        launch_time = new Date(value['first']['datetime']).toLocaleString("en-AU");
-                    } else {
-                        launch_time = value['first']['datetime'];
-                    }
-
-                    if (getCookie('imperial') == 'true') {
-                        launch_range = parseFloat(value['first']['range_km'])*0.621371;
-                    } else {
-                        launch_range = parseFloat(value['first']['range_km']);
-                    }
-
-                    launch_bearing = Math.floor(parseFloat(value['first']['bearing'])) + "˚ True.";
 
                     //check if row selected
                     var match = false;
@@ -424,18 +551,7 @@
                         });
                     }
 
-                    if (getCookie('imperial') == 'true') {
-                        launchIconTitle = value['serial'] + ' First Observed Position (' + launch_lat + ', ' + launch_lon+ ', ' + Math.floor(launch_alt) + 'ft) <br/>at ' + launch_time + ', ' + Math.floor(launch_range) + ' mi range, ' + launch_bearing;
-                    } else {
-                        launchIconTitle = value['serial'] + ' First Observed Position (' + launch_lat + ', ' + launch_lon+ ', ' + Math.floor(launch_alt) + 'm) <br/>at ' + launch_time + ', ' + Math.floor(launch_range) + ' km range, ' + launch_bearing;
-                    }
-
-                    launchMarker = L.marker([launch_lat, launch_lon],
-                        {
-                            alt: value['serial'],
-                            icon: launch_icon
-                        })
-                        .bindTooltip(launchIconTitle,{permanent:false,direction:'right'})
+                    const launchMarker = positionMarker(value, 'first', launch_icon)
                         .on("click", function(e){
                             // Bump up the size of the launch icon slightly on click.
                             if (e.sourceTarget.options.icon['options']['iconSize'][0] == 15) {
@@ -468,7 +584,7 @@
                             e.sourceTarget.setIcon(new_icon);
                         });
                     
-                    launchBounds.extend([launch_lat, launch_lon]);
+                    launchBounds.extend(launchMarker.getLatLng());
                     historicalsonde.addLayer(launchMarker)
                 }
                 mymap.fitBounds(launchBounds);
@@ -511,28 +627,6 @@
                                     }
                                     
                                     if (!quickLaunches) {
-                                        //launch marker
-                                        launch_lat = parseFloat(data['first'][0]);
-                                        launch_lon = parseFloat(data['first'][1]);
-                                        if (getCookie('imperial') == 'true') {
-                                            launch_alt = parseFloat(data['first'][2])*3.28084;
-                                        } else {
-                                            launch_alt = parseFloat(data['first'][2]);
-                                        }
-                                        if (getCookie('UTC') == 'false') {
-                                            launch_time = new Date(data['first_time']).toLocaleString("en-AU");
-                                        } else {
-                                            launch_time = data['first_time'];
-                                        }
-
-                                        if (getCookie('imperial') == 'true') {
-                                            launch_range = parseFloat(data['first_range_km'])*0.621371;
-                                        } else {
-                                            launch_range = parseFloat(data['first_range_km']);
-                                        }
-
-                                        launch_bearing = Math.floor(parseFloat(data['first_bearing'])) + "˚ True.";
-
                                         if (selectedrows.length == table.getData().length) {
                                             launch_icon = L.icon({
                                                 iconUrl: "{{ url_for('static', filename='img/launch_marker.png') }}",
@@ -547,18 +641,7 @@
                                             });
                                         }
 
-                                        if (getCookie('imperial') == 'true') {
-                                            launchIconTitle = data['serial'] + ' First Observed Position (' + launch_lat + ', ' + launch_lon+ ', ' + Math.floor(launch_alt) + 'ft) <br/>at ' + launch_time + ', ' + Math.floor(launch_range) + ' mi range, ' + launch_bearing;
-                                        } else {
-                                            launchIconTitle = data['serial'] + ' First Observed Position (' + launch_lat + ', ' + launch_lon+ ', ' + Math.floor(launch_alt) + 'm) <br/>at ' + launch_time + ', ' + Math.floor(launch_range) + ' km range, ' + launch_bearing;
-                                        }
-
-                                        launchMarker = L.marker([launch_lat, launch_lon],
-                                            {
-                                                alt: data['serial'],
-                                                icon: launch_icon
-                                            })
-                                            .bindTooltip(launchIconTitle,{permanent:false,direction:'right'})
+                                        const launchMarker = positionMarker(data, 'first', launch_icon)
                                             .on("click", function(e){
                                                 // Bump up the size of the launch icon slightly on click.
                                                 if (e.sourceTarget.options.icon['options']['iconSize'][0] == 15) {
@@ -594,30 +677,7 @@
                                         historicalsonde.addLayer(launchMarker)
                                     }
                                     
-                                    landing_lat = parseFloat(data['last'][0]);
-                                    landing_lon = parseFloat(data['last'][1]);
-
                                     if (!quickLandings) {
-                                        //landing marker
-                                        if (getCookie('imperial') == 'true') {
-                                            landing_alt = parseFloat(data['last'][2])*3.28084;
-                                        } else {
-                                            landing_alt = parseFloat(data['last'][2]);
-                                        }
-                                        if (getCookie('UTC') == 'false') {
-                                            landing_time = new Date(data['last_time']).toLocaleString("en-AU");
-                                        } else {
-                                            landing_time = data['last_time']
-                                        }
-                                        
-                                        if (getCookie('imperial') == 'true') {
-                                            landing_range = parseFloat(data['last_range_km'])*0.621371;
-                                        } else {
-                                            landing_range = parseFloat(data['last_range_km']);
-                                        }
-
-                                        landing_bearing = Math.floor(parseFloat(data['last_bearing'])) + "˚ True.";
-
                                         if (selectedrows.length == table.getData().length) {
                                             landing_icon = L.icon({
                                                 iconUrl: "{{ url_for('static', filename='img/landing_marker.png') }}",
@@ -632,18 +692,7 @@
                                             });
                                         }
 
-                                        if (getCookie('imperial') == 'true') {
-                                            landingIconTitle = data['serial'] + ' Last Observed Position (' + landing_lat + ', ' + landing_lon+ ', ' + Math.floor(landing_alt) + 'ft) <br/>at ' + landing_time + ', ' + Math.floor(landing_range) + ' mi range, ' + landing_bearing;
-                                        } else {
-                                            landingIconTitle = data['serial'] + ' Last Observed Position (' + landing_lat + ', ' + landing_lon+ ', ' + Math.floor(landing_alt) + 'm) <br/>at ' + landing_time + ', ' + Math.floor(landing_range) + ' km range, ' + landing_bearing;
-                                        }
-
-                                        landingMarker = L.marker([landing_lat, landing_lon],
-                                            {
-                                                alt: data['serial'],
-                                                icon: landing_icon
-                                            })
-                                            .bindTooltip(landingIconTitle,{permanent:false,direction:'right'})
+                                        const landingMarker = positionMarker(data, 'last', landing_icon)
                                             .on("click", function(e){
                                                 // Bump up the size of the landing icon slightly on click.
                                                 if (e.sourceTarget.options.icon['options']['iconSize'][0] == 15) {
@@ -680,40 +729,14 @@
                                     }
                                     
                                     //burst marker
-                                    burst_lat = parseFloat(data['burst'][0]);
-                                    burst_lon = parseFloat(data['burst'][1]);
-                                    if (getCookie('imperial') == 'true') {
-                                        burst_alt = parseFloat(data['burst'][2])*3.28084;
-                                    } else {
-                                        burst_alt = parseFloat(data['burst'][2]);
-                                    }
-                                    if (getCookie('UTC') == 'false') {
-                                        burst_time = new Date(data['burst_time']).toLocaleString("en-AU");
-                                    } else {
-                                        burst_time = data['burst_time'];
-                                    }
-
                                     burst_icon = L.icon({
                                         iconUrl: "{{ url_for('static', filename='img/burst_marker.png') }}",
                                         iconSize: [15,15],
                                         iconAnchor: [7.5,7.5]
                                     });
 
-                                    if (getCookie('imperial') == 'true') {
-                                        burstIconTitle = selectedrows[i]['serial'] + ' Burst at ' + Math.floor(burst_alt) + 'ft';
-                                    } else {
-                                        burstIconTitle = selectedrows[i]['serial'] + ' Burst at ' + Math.floor(burst_alt) + 'm';
-                                    }
-
-                                    burstMarker = L.marker([burst_lat, burst_lon],
-                                        {
-                                            alt:burstIconTitle,
-                                            icon: burst_icon
-                                        })
-                                        .bindTooltip(burstIconTitle,{permanent:false,direction:'right'});
-
-                                    if (burst_lat != landing_lat && burst_lon != landing_lon) {
-                                        historicalsonde.addLayer(burstMarker)
+                                    if (data.burst[0] != data.last[0] && data.burst[1] != data.last[1]) {
+                                        historicalsonde.addLayer(positionMarker(data, 'burst', burst_icon));
                                     }
 
                                     historicalsonde.addLayer(sonde_path)
@@ -1087,6 +1110,13 @@
             
             // Create map object.
             mymap = L.map('mapid').setView([autorx_config.station_lat, autorx_config.station_lon], 8);
+            mymap.on('click movestart resize', closePosition);
+            document.addEventListener('keydown', function(e) {
+                if (e.key === 'Escape' && activeMarker) {
+                    if (details.contains(document.activeElement)) activeMarker.getElement().focus({preventScroll: true});
+                    closePosition();
+                }
+            });
             mymap.addControl(new L.Control.Fullscreen());
             if (mapTheme != 'Dark' && mapTheme != 'WorldImagery') {
                 home_marker = L.marker([autorx_config.station_lat, autorx_config.station_lon, autorx_config.alt],
@@ -1619,5 +1649,21 @@
         <i id="myBtn3" onclick="changeSkewT()" class="icon-chart-line" style="font-size:4vh;font-size:calc(var(--vh, 1vh) * 4);"></i>
     </div>
 </div>
+    <template id="position-template">
+        <div id="position-details">
+            <strong></strong> · <span></span>
+            <time></time>
+            <div class="coordinates">
+                <input readonly aria-label="Latitude, longitude">
+                <button type="button" aria-live="polite">Copy</button>
+            </div>
+            <div role="status"></div>
+            <dl>
+                <div><dt>Altitude</dt><dd></dd></div>
+                <div><dt>Range</dt><dd></dd></div>
+                <div><dt>True bearing</dt><dd></dd></div>
+            </dl>
+        </div>
+    </template>
 </body>
 </html>
